@@ -1,0 +1,200 @@
+name: Standalone build
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Targets to build ('all' or comma-separated: linux-x86_64, darwin-arm64, windows-x86_64)"
+        required: false
+        default: all
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/standalone-build.yml"
+      - "tools/packaging/package_standalone.py"
+      - "tools/packaging/smoke_standalone.py"
+      - "tools/packaging/package_terminal.py"
+      - "tools/packaging/locks/**"
+      - "app/desktop/scripts/stage-control.py"
+      - "app/host/**"
+      - "terminal/strata.py"
+      - "terminal/strata_cli/**"
+      - "terminal/strata_control/**"
+      - "terminal/serve/**"
+  pull_request:
+    paths:
+      - ".github/workflows/standalone-build.yml"
+      - "tools/packaging/package_standalone.py"
+      - "tools/packaging/smoke_standalone.py"
+      - "tools/packaging/package_terminal.py"
+      - "tools/packaging/locks/**"
+      - "app/desktop/scripts/stage-control.py"
+      - "app/host/**"
+      - "terminal/strata.py"
+      - "terminal/strata_cli/**"
+      - "terminal/strata_control/**"
+      - "terminal/serve/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: standalone-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Select standalone targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      include: ${{ steps.select.outputs.include }}
+      has_targets: ${{ steps.select.outputs.has_targets }}
+    steps:
+      - name: Compute matrix targets
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGETS_INPUT: ${{ inputs.targets || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          all_targets = [
+              {"target": "linux-x86_64", "os": "ubuntu-24.04", "ext": "tar.gz"},
+              {"target": "darwin-arm64", "os": "macos-15", "ext": "tar.gz"},
+              {"target": "windows-x86_64", "os": "windows-2022", "ext": "zip"},
+          ]
+
+          raw = (os.environ.get("TARGETS_INPUT") or "all").strip()
+          if os.environ.get("EVENT_NAME") != "workflow_dispatch" or not raw or raw == "all":
+              selected = all_targets
+          else:
+              wanted = {part.strip() for part in raw.replace(",", " ").split() if part.strip()}
+              known = {item["target"] for item in all_targets}
+              unknown = sorted(wanted - known)
+              if unknown:
+                  raise SystemExit(f"Unknown standalone target(s): {', '.join(unknown)}")
+              selected = [item for item in all_targets if item["target"] in wanted]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"include={json.dumps(selected)}\n")
+              fh.write(f"has_targets={'true' if selected else 'false'}\n")
+          PY
+
+  build:
+    name: Standalone / ${{ matrix.target }}
+    needs: prepare
+    if: ${{ needs.prepare.outputs.has_targets == 'true' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.include) }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache standalone package downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/strata-pkg-cache
+          key: strata-standalone-${{ matrix.target }}-${{ hashFiles('tools/packaging/package_standalone.py', 'tools/packaging/package_terminal.py', 'tools/packaging/locks/**') }}
+          restore-keys: |
+            strata-standalone-${{ matrix.target }}-
+
+      - name: Run CLI GUI unit tests
+        run: PYTHONPATH=terminal python -m unittest -v terminal/tests/terminal/test_gui_cmd.py
+
+      - name: Build standalone package
+        run: |
+          python tools/packaging/package_standalone.py \
+            --out dist \
+            --target "${{ matrix.target }}" \
+            --cache "$RUNNER_TEMP/strata-pkg-cache"
+
+      - name: Smoke test standalone package
+        run: |
+          shopt -s nullglob
+          archives=(dist/strata-standalone-*-"${{ matrix.target }}"."${{ matrix.ext }}")
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "Expected 1 archive for ${{ matrix.target }}, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          python tools/packaging/smoke_standalone.py \
+            "${archives[0]}" \
+            --json "$RUNNER_TEMP/smoke-${{ matrix.target }}.json"
+
+      - name: Upload standalone artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-standalone-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/strata-standalone-*-${{ matrix.target }}.${{ matrix.ext }}
+            dist/strata-standalone-*-${{ matrix.target }}.manifest.json
+            ${{ runner.temp }}/smoke-${{ matrix.target }}.json
+
+      - name: Write job summary
+        if: always()
+        env:
+          TARGET: ${{ matrix.target }}
+          SMOKE_PATH: ${{ runner.temp }}/smoke-${{ matrix.target }}.json
+        run: |
+          python - <<'PY'
+          import glob
+          import json
+          import os
+          from pathlib import Path
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_path:
+              raise SystemExit(0)
+
+          target = os.environ["TARGET"]
+          lines = [f"### Standalone build ({target})", ""]
+
+          manifests = sorted(glob.glob(f"dist/strata-standalone-*-{target}.manifest.json"))
+          if manifests:
+              manifest = json.loads(Path(manifests[0]).read_text(encoding="utf-8"))
+              size_mb = manifest["bytes"] / (1024 * 1024)
+              lines.extend([
+                  f"- **Version**: `{manifest.get('version', 'unknown')}`",
+                  f"- **Archive**: `{manifest.get('archive', 'unknown')}` ({size_mb:.1f} MiB)",
+                  f"- **SHA-256**: `{manifest.get('sha256', 'unknown')}`",
+                  f"- **Node**: `{manifest.get('node', {}).get('version', 'unknown')}`",
+                  f"- **Control**: `{manifest.get('control', {}).get('version', 'unknown')}`",
+              ])
+          else:
+              lines.append("- Manifest file was not produced.")
+
+          smoke_file = Path(os.environ["SMOKE_PATH"])
+          if smoke_file.is_file():
+              smoke = json.loads(smoke_file.read_text(encoding="utf-8"))
+              lines.extend(["", "| Smoke Check | Result |", "| --- | --- |"])
+              for entry in smoke.get("checks", []):
+                  name = entry.get("name", "")
+                  status = "PASS" if entry.get("ok") else f"FAIL ({entry.get('detail', '')})"
+                  lines.append(f"| `{name}` | {status} |")
+          else:
+              lines.append("- Smoke report was not produced.")
+
+          with open(summary_path, "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY

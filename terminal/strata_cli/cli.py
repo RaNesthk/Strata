@@ -532,6 +532,8 @@ def parser() -> argparse.ArgumentParser:
     tune_commands.add_presets(sp)
     from strata_cli.launch import cmd as launch_cmd
     launch_cmd.add_parsers(sp)
+    from strata_cli import gui_cmd
+    gui_cmd.add_parser(sp)
     monitor_commands.add_status(sp)
     monitor_commands.add_monitor(sp)
     monitor_commands.add_logs(sp)
@@ -2345,6 +2347,9 @@ def _run(a: argparse.Namespace) -> int:
         if a.command in ("launch", "connect"):
             from strata_cli.launch import cmd as launch_cmd
             return launch_cmd.run_launch(a) if a.command == "launch" else launch_cmd.run_connect(a)
+        if a.command == "gui":
+            from strata_cli import gui_cmd
+            return gui_cmd.run(a)
         if a.command == "tune":
             return _tune(a)
         if a.command == "runtime":
@@ -2446,10 +2451,12 @@ def main(argv: list[str] | None = None) -> int:
         if a.output == "jsonl":
             return _serve_error(a, "--json is one-shot only; use --output jsonl for foreground events")
         a.output = "json"
+        if a.command == "gui":
+            a.plan = True
     if not getattr(a, "quiet", False) or getattr(a, "output", "human") in ("json", "jsonl"):
         return _run(a)
     if a.command in ("status", "monitor", "logs", "connection", "config") or \
-            (a.command == "serve" and not a.plan):
+            (a.command in ("serve", "gui") and not a.plan):
         return _run(a)
     captured = _QuietCapture()
     with contextlib.redirect_stdout(captured):
