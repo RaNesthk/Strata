@@ -45,24 +45,56 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  prepare:
+    name: Select standalone targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      include: ${{ steps.select.outputs.include }}
+      has_targets: ${{ steps.select.outputs.has_targets }}
+    steps:
+      - name: Compute matrix targets
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGETS_INPUT: ${{ inputs.targets || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          all_targets = [
+              {"target": "linux-x86_64", "os": "ubuntu-24.04", "ext": "tar.gz"},
+              {"target": "darwin-arm64", "os": "macos-15", "ext": "tar.gz"},
+              {"target": "windows-x86_64", "os": "windows-2022", "ext": "zip"},
+          ]
+
+          raw = (os.environ.get("TARGETS_INPUT") or "all").strip()
+          if os.environ.get("EVENT_NAME") != "workflow_dispatch" or not raw or raw == "all":
+              selected = all_targets
+          else:
+              wanted = {part.strip() for part in raw.replace(",", " ").split() if part.strip()}
+              known = {item["target"] for item in all_targets}
+              unknown = sorted(wanted - known)
+              if unknown:
+                  raise SystemExit(f"Unknown standalone target(s): {', '.join(unknown)}")
+              selected = [item for item in all_targets if item["target"] in wanted]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"include={json.dumps(selected)}\n")
+              fh.write(f"has_targets={'true' if selected else 'false'}\n")
+          PY
+
   build:
     name: Standalone / ${{ matrix.target }}
+    needs: prepare
+    if: ${{ needs.prepare.outputs.has_targets == 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.targets == 'all' || contains(inputs.targets, matrix.target) }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: linux-x86_64
-            os: ubuntu-24.04
-            ext: tar.gz
-          - target: darwin-arm64
-            os: macos-15
-            ext: tar.gz
-          - target: windows-x86_64
-            os: windows-2022
-            ext: zip
+        include: ${{ fromJSON(needs.prepare.outputs.include) }}
     defaults:
       run:
         shell: bash
